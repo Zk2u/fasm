@@ -5,12 +5,13 @@
 //! store implementation.
 
 use std::{
+    collections::BTreeMap,
     future::Future,
     ops::Bound,
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use fasm_storage::{FlatEngine, RawKv};
+use fasm_storage::{FlatEngine, KvPair, RawKv, is_empty_range};
 
 use js_sys::{Function, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -21,12 +22,68 @@ use super::{
     KV_STORE, RequestFuture, TransactionEnd, TransactionOutcome, bytes_to_js, dom_error,
     global_factory,
 };
-use crate::{
-    IndexedDbError, IndexedDbStore,
-    overlay::{Rows, Snapshot},
-    session::layout_error,
-    store::Scope,
-};
+use crate::{IndexedDbError, IndexedDbStore, session::layout_error, store::Scope};
+
+pub(crate) type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+#[derive(Default)]
+struct FixtureRaw(Rows);
+
+impl RawKv for FixtureRaw {
+    type Error = IndexedDbError;
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(self.0.get(key).cloned())
+    }
+
+    fn scan(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        forward: bool,
+    ) -> Result<Vec<KvPair>, Self::Error> {
+        if is_empty_range(&start, &end) {
+            return Ok(Vec::new());
+        }
+        let mut rows: Vec<_> = self
+            .0
+            .range::<[u8], _>((start, end))
+            .map(|(key, value)| KvPair {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        if !forward {
+            rows.reverse();
+        }
+        Ok(rows)
+    }
+
+    fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<(), Self::Error> {
+        self.0.insert(key.to_vec(), value.to_vec());
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<(), Self::Error> {
+        self.0.remove(key);
+        Ok(())
+    }
+
+    fn clear_range(&mut self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<(), Self::Error> {
+        if is_empty_range(&start, &end) {
+            return Ok(());
+        }
+        let keys: Vec<_> = self
+            .0
+            .range::<[u8], _>((start, end))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.0.remove(&key);
+        }
+        Ok(())
+    }
+}
 
 static NEXT_DATABASE: AtomicU32 = AtomicU32::new(1);
 
@@ -56,7 +113,7 @@ pub(crate) fn unique_name(test_name: &str) -> String {
 
 /// Builds real directory-layer rows through the shared engine.
 pub(crate) fn root_rows(rows: &[(&[u8], &[u8])]) -> Result<Rows, IndexedDbError> {
-    let mut engine = FlatEngine::new(Snapshot::new(Rows::new()));
+    let mut engine = FlatEngine::new(FixtureRaw::default());
     for (key, value) in rows {
         engine.set(&[], key, value).map_err(layout_error)?;
     }

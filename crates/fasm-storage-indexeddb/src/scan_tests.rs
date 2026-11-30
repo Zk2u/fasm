@@ -1,4 +1,4 @@
-//! Browser tests for snapshot ranges, mutations, and bounded traversal.
+//! Browser tests for bounded ranges, mutations, and paginated traversal.
 
 use std::{collections::BTreeMap, ops::Bound};
 

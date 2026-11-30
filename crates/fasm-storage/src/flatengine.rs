@@ -1,10 +1,12 @@
-//! The flat directory layout engine over a [`RawKv`] view.
+//! The flat directory layout engines over [`RawKv`] and [`AsyncRawKv`] views.
 //!
-//! One layout, written and tested once here; the flat backends
+//! One layout, written and tested once here; the synchronous flat backends
 //! (btreemap, redb) implement [`RawKv`] over their transaction views and
-//! route every operation through [`FlatEngine`]. FDB does not use this —
-//! it uses FDB's native directory layer over the same row layouts (the
-//! [`crate::flatdir`] module documents the shared layouts).
+//! route every operation through [`FlatEngine`], while asynchronous flat
+//! backends (IndexedDB) implement [`AsyncRawKv`] and route through
+//! [`AsyncFlatEngine`]. FDB does not use these — it uses FDB's native
+//! directory layer over the same row layouts (the [`crate::flatdir`] module
+//! documents the shared layouts).
 //!
 //! The engine's layout is a verbatim port of FoundationDB's
 //! `DirectoryLayer` (see [`crate::flatdir`]): a node tree of allocated
@@ -21,10 +23,11 @@
 use core::ops::Bound;
 use rand::rng as thread_rng;
 
+use crate::flatdir::hca::ThreadRngSource;
 use crate::flatdir::layout::{ROOT_PATH_SEGMENT, data_region};
 use crate::flatdir::ops;
 use crate::key::validate_dir;
-use crate::rawkv::RawKv;
+use crate::rawkv::{AsyncRawKv, RawKv};
 use crate::stream::KvPair;
 
 /// Re-exported for the backends' error types (defined with the layout
@@ -163,15 +166,7 @@ impl<R: RawKv> FlatEngine<R> {
         let Some(prefix) = self.prefix_of(dir)? else {
             return Ok(None);
         };
-        let (rs, re) = map_bounds(&prefix, start, end);
-        if raw_range_empty(&rs, &re) {
-            return Ok(None);
-        }
-        Ok(Some(DataBounds {
-            prefix,
-            start: rs,
-            end: re,
-        }))
+        Ok(map_data_bounds(&prefix, start, end))
     }
 
     /// Set `key` within `dir`, allocating `dir` (and any missing
@@ -260,6 +255,219 @@ impl<R: RawKv> FlatEngine<R> {
         ops::check_version_read(&self.raw)?;
         ops::remove_dir(&mut self.raw, &Self::layer_path(dir))
     }
+}
+
+/// The flat directory layout over an asynchronous raw byte view.
+///
+/// Mirrors [`FlatEngine`] over [`AsyncRawKv`] so asynchronous backends share
+/// the exact FoundationDB `DirectoryLayer` layout, tuple encoding, HCA window
+/// rules, and error contract without copying the database into memory.
+pub struct AsyncFlatEngine<R: AsyncRawKv> {
+    raw: R,
+}
+
+impl<R: AsyncRawKv> AsyncFlatEngine<R> {
+    /// Wrap an asynchronous raw view.
+    pub fn new(raw: R) -> Self {
+        Self { raw }
+    }
+
+    /// The underlying view.
+    pub fn raw(&self) -> &R {
+        &self.raw
+    }
+
+    /// The mutable underlying view.
+    pub fn raw_mut(&mut self) -> &mut R {
+        &mut self.raw
+    }
+
+    /// Consume the engine and return its underlying view.
+    pub fn into_raw(self) -> R {
+        self.raw
+    }
+
+    fn layer_path<'a>(dir: &[&'a [u8]]) -> Vec<&'a [u8]> {
+        let mut v: Vec<&'a [u8]> = Vec::with_capacity(dir.len() + 1);
+        v.push(ROOT_PATH_SEGMENT.as_bytes());
+        v.extend_from_slice(dir);
+        v
+    }
+
+    /// Resolve `dir` to its allocated prefix.
+    ///
+    /// Returns `Ok(None)` when the store is fresh or `dir` does not exist.
+    pub async fn prefix_of(&self, dir: &[&[u8]]) -> Result<Option<Vec<u8>>, FlatError<R::Error>> {
+        validate_dir(dir).map_err(FlatError::Key)?;
+        ops::check_version_read_async(&self.raw).await?;
+        let path = Self::layer_path(dir);
+        ops::find_async(&self.raw, &path).await
+    }
+
+    /// Resolve `dir`, allocating any missing directories (and the anchor and
+    /// version row on a fresh store) along the path.
+    pub async fn allocate_dir(&mut self, dir: &[&[u8]]) -> Result<Vec<u8>, FlatError<R::Error>> {
+        validate_dir(dir).map_err(FlatError::Key)?;
+        let path = Self::layer_path(dir);
+        let mut rng = ThreadRngSource;
+        ops::create_or_open_async(&mut self.raw, &path, true, &mut rng)
+            .await
+            .map(|p| p.expect("create_or_open_async with creation returns Some"))
+    }
+
+    /// Get `key` within `dir`. A missing directory yields `Ok(None)`.
+    pub async fn get(
+        &self,
+        dir: &[&[u8]],
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, FlatError<R::Error>> {
+        let Some(prefix) = self.prefix_of(dir).await? else {
+            return Ok(None);
+        };
+        let mut raw_key = prefix;
+        raw_key.extend_from_slice(key);
+        Ok(self.raw.get(&raw_key).await?)
+    }
+
+    /// Check whether `key` exists within `dir`. A missing directory yields
+    /// `Ok(false)`.
+    pub async fn exists(&self, dir: &[&[u8]], key: &[u8]) -> Result<bool, FlatError<R::Error>> {
+        let Some(prefix) = self.prefix_of(dir).await? else {
+            return Ok(false);
+        };
+        let mut raw_key = prefix;
+        raw_key.extend_from_slice(key);
+        Ok(self.raw.exists(&raw_key).await?)
+    }
+
+    /// Scan within `dir` between `start` and `end`, ascending or descending.
+    /// A missing directory yields no rows.
+    pub async fn scan(
+        &self,
+        dir: &[&[u8]],
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        forward: bool,
+    ) -> Result<Vec<KvPair>, FlatError<R::Error>> {
+        let Some(bounds) = self.data_bounds(dir, start, end).await? else {
+            return Ok(Vec::new());
+        };
+        let owned = (bounds.start, bounds.end);
+        let (rs, re) = bounds_ref(&owned);
+        let rows = self.raw.scan(rs, re, forward, None).await?;
+        let plen = bounds.prefix.len();
+        Ok(rows
+            .into_iter()
+            .map(|pair| KvPair {
+                key: pair.key[plen..].to_vec(),
+                value: pair.value,
+            })
+            .collect())
+    }
+
+    /// Resolve `dir` and map within-directory bounds to raw engine bounds.
+    pub async fn data_bounds(
+        &self,
+        dir: &[&[u8]],
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Option<DataBounds>, FlatError<R::Error>> {
+        let Some(prefix) = self.prefix_of(dir).await? else {
+            return Ok(None);
+        };
+        Ok(map_data_bounds(&prefix, start, end))
+    }
+
+    /// Set `key` within `dir`, allocating `dir` and any missing ancestors if
+    /// needed.
+    pub async fn set(
+        &mut self,
+        dir: &[&[u8]],
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), FlatError<R::Error>> {
+        let prefix = self.allocate_dir(dir).await?;
+        let mut raw_key = prefix;
+        raw_key.extend_from_slice(key);
+        self.raw.insert(&raw_key, value).await?;
+        Ok(())
+    }
+
+    /// Delete `key` within `dir` (a no-op if the directory or key is absent).
+    pub async fn delete(&mut self, dir: &[&[u8]], key: &[u8]) -> Result<(), FlatError<R::Error>> {
+        let Some(prefix) = self.prefix_of(dir).await? else {
+            return Ok(());
+        };
+        let mut raw_key = prefix;
+        raw_key.extend_from_slice(key);
+        self.raw.delete(&raw_key).await?;
+        Ok(())
+    }
+
+    /// Clear `start <= k < end` within `dir` (a no-op if `dir` does not exist).
+    pub async fn clear_range(
+        &mut self,
+        dir: &[&[u8]],
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<(), FlatError<R::Error>> {
+        let Some(bounds) = self.data_bounds(dir, start, end).await? else {
+            return Ok(());
+        };
+        let owned = (bounds.start, bounds.end);
+        let (rs, re) = bounds_ref(&owned);
+        self.raw.clear_range(rs, re).await?;
+        Ok(())
+    }
+
+    /// List the immediate child segment names under `dir`, sorted ascending.
+    pub async fn list_dirs(&self, dir: &[&[u8]]) -> Result<Vec<Vec<u8>>, FlatError<R::Error>> {
+        validate_dir(dir).map_err(FlatError::Key)?;
+        ops::check_version_read_async(&self.raw).await?;
+        let path = Self::layer_path(dir);
+        let Some(prefix) = ops::find_async(&self.raw, &path).await? else {
+            return Ok(Vec::new());
+        };
+        let names = ops::list_children_async(&self.raw, &prefix).await?;
+        Ok(names.into_iter().map(|s| s.into_bytes()).collect())
+    }
+
+    /// Whether `dir` exists.
+    pub async fn dir_exists(&self, dir: &[&[u8]]) -> Result<bool, FlatError<R::Error>> {
+        validate_dir(dir).map_err(FlatError::Key)?;
+        ops::check_version_read_async(&self.raw).await?;
+        let path = Self::layer_path(dir);
+        Ok(ops::find_async(&self.raw, &path).await?.is_some())
+    }
+
+    /// Remove `dir` recursively: its subdirectories and its own key data.
+    pub async fn remove_dir(&mut self, dir: &[&[u8]]) -> Result<bool, FlatError<R::Error>> {
+        validate_dir(dir).map_err(FlatError::Key)?;
+        if dir.is_empty() {
+            return Err(FlatError::Key(crate::key::KeyError::RootNotRemovable));
+        }
+        ops::check_version_read_async(&self.raw).await?;
+        let path = Self::layer_path(dir);
+        ops::remove_dir_async(&mut self.raw, &path).await
+    }
+}
+
+/// Map within-directory key bounds onto the raw engine range under an already
+/// resolved directory `prefix`, returning `None` when the range is empty.
+pub fn map_data_bounds(
+    prefix: &[u8],
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+) -> Option<DataBounds> {
+    let (rs, re) = map_bounds(prefix, start, end);
+    if raw_range_empty(&rs, &re) {
+        return None;
+    }
+    Some(DataBounds {
+        prefix: prefix.to_vec(),
+        start: rs,
+        end: re,
+    })
 }
 
 /// The raw engine range of one directory's data: the resolved prefix and
@@ -845,5 +1053,267 @@ mod tests {
         }
         // The store still validates as a whole layout.
         assert!(ops::validate(e.raw()).is_ok());
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    mod async_tests {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use super::*;
+
+        #[derive(Default)]
+        struct AsyncMem {
+            map: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+        }
+
+        impl AsyncRawKv for AsyncMem {
+            type Error = std::convert::Infallible;
+
+            async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Self::Error> {
+                Ok(self.map.lock().unwrap().get(key).cloned())
+            }
+
+            async fn exists(&self, key: &[u8]) -> Result<bool, Self::Error> {
+                Ok(self.map.lock().unwrap().contains_key(key))
+            }
+
+            async fn scan(
+                &self,
+                start: Bound<&[u8]>,
+                end: Bound<&[u8]>,
+                forward: bool,
+                limit: Option<usize>,
+            ) -> Result<Vec<KvPair>, Self::Error> {
+                if limit == Some(0) {
+                    return Ok(Vec::new());
+                }
+                let map = self.map.lock().unwrap();
+                let mut rows: Vec<KvPair> = map
+                    .iter()
+                    .filter(|(k, _)| {
+                        let k = k.as_slice();
+                        let above = match start {
+                            Bound::Unbounded => true,
+                            Bound::Included(s) => k >= s,
+                            Bound::Excluded(s) => k > s,
+                        };
+                        let below = match end {
+                            Bound::Unbounded => true,
+                            Bound::Excluded(e) => k < e,
+                            Bound::Included(e) => k <= e,
+                        };
+                        above && below
+                    })
+                    .map(|(k, v)| KvPair {
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect();
+                if !forward {
+                    rows.reverse();
+                }
+                if let Some(limit) = limit {
+                    rows.truncate(limit);
+                }
+                Ok(rows)
+            }
+
+            async fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<(), Self::Error> {
+                self.map
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_vec(), value.to_vec());
+                Ok(())
+            }
+
+            async fn delete(&mut self, key: &[u8]) -> Result<(), Self::Error> {
+                self.map.lock().unwrap().remove(key);
+                Ok(())
+            }
+
+            async fn clear_range(
+                &mut self,
+                start: Bound<&[u8]>,
+                end: Bound<&[u8]>,
+            ) -> Result<(), Self::Error> {
+                let mut map = self.map.lock().unwrap();
+                let keys: Vec<Vec<u8>> = map
+                    .keys()
+                    .filter(|k| {
+                        let k = k.as_slice();
+                        let above = match start {
+                            Bound::Unbounded => true,
+                            Bound::Included(s) => k >= s,
+                            Bound::Excluded(s) => k > s,
+                        };
+                        let below = match end {
+                            Bound::Unbounded => true,
+                            Bound::Excluded(e) => k < e,
+                            Bound::Included(e) => k <= e,
+                        };
+                        above && below
+                    })
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    map.remove(&k);
+                }
+                Ok(())
+            }
+        }
+
+        fn assert_send<T: Send>(_: &T) {}
+
+        #[tokio::test]
+        async fn async_engine_futures_are_send_and_round_trip() {
+            let mut e = AsyncFlatEngine::new(AsyncMem::default());
+            {
+                let fut = e.set(&[b"a", b"b"], b"k1", b"v1");
+                assert_send(&fut);
+                fut.await.unwrap();
+            }
+            {
+                let fut = e.get(&[b"a", b"b"], b"k1");
+                assert_send(&fut);
+                assert_eq!(fut.await.unwrap(), Some(b"v1".to_vec()));
+            }
+            assert!(e.exists(&[b"a", b"b"], b"k1").await.unwrap());
+            assert!(!e.exists(&[b"a", b"b"], b"missing").await.unwrap());
+            assert!(!e.exists(&[b"missing"], b"k1").await.unwrap());
+            assert_eq!(e.list_dirs(&[]).await.unwrap(), vec![b"a".to_vec()]);
+            assert_eq!(e.list_dirs(&[b"a"]).await.unwrap(), vec![b"b".to_vec()]);
+
+            assert!(e.remove_dir(&[b"a"]).await.unwrap());
+            assert!(!e.dir_exists(&[b"a"]).await.unwrap());
+            assert!(!e.dir_exists(&[b"a", b"b"]).await.unwrap());
+            assert_eq!(e.get(&[b"a", b"b"], b"k1").await.unwrap(), None);
+            assert!(ops::validate_async(e.raw()).await.is_ok());
+        }
+
+        #[tokio::test]
+        async fn async_engine_handles_many_allocations_foreign_and_clear_range() {
+            let mut e = AsyncFlatEngine::new(AsyncMem::default());
+            for i in 0..130u32 {
+                let d = format!("d{i:03}").into_bytes();
+                let p = e.allocate_dir(&[d.as_slice()]).await.unwrap();
+                assert!((0x0c..=0x1c).contains(&p[0]));
+            }
+            e.set(&[b"d000"], b"a", b"1").await.unwrap();
+            e.set(&[b"d000"], b"b", b"2").await.unwrap();
+            e.set(&[b"d000"], b"c", b"3").await.unwrap();
+            e.clear_range(&[b"d000"], Bound::Included(b"b"), Bound::Excluded(b"c"))
+                .await
+                .unwrap();
+            let rows = e
+                .scan(&[b"d000"], Bound::Unbounded, Bound::Unbounded, false)
+                .await
+                .unwrap();
+            let keys: Vec<Vec<u8>> = rows.into_iter().map(|p| p.key).collect();
+            assert_eq!(keys, vec![b"c".to_vec(), b"a".to_vec()]);
+            assert!(ops::validate_async(e.raw()).await.is_ok());
+
+            let mut foreign = AsyncFlatEngine::new(AsyncMem::default());
+            let mut v = [0u8; 12];
+            v[0..4].copy_from_slice(&2u32.to_le_bytes());
+            foreign
+                .raw_mut()
+                .insert(crate::flatdir::layout::VERSION_KEY, &v)
+                .await
+                .unwrap();
+            assert_eq!(foreign.get(&[], b"k").await, Err(FlatError::Foreign));
+            assert_eq!(foreign.set(&[], b"k", b"v").await, Err(FlatError::Foreign));
+            assert_eq!(
+                foreign.remove_dir(&[]).await,
+                Err(FlatError::Key(KeyError::RootNotRemovable))
+            );
+        }
+
+        #[tokio::test]
+        async fn sync_and_async_flatdir_ops_produce_byte_identical_raw_maps() {
+            use crate::flatdir::hca::Lcg;
+
+            let mut sync_raw = Mem::default();
+            let mut async_raw = AsyncMem::default();
+            let mut sync_rng = Lcg::new(42);
+            let mut async_rng = Lcg::new(42);
+
+            // Build nested directories and cross the first HCA window advance (32).
+            let mut paths: Vec<Vec<Vec<u8>>> = vec![
+                vec![b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()],
+                vec![b"alpha".to_vec(), b"delta".to_vec()],
+                vec![b"nested".to_vec(), b"one".to_vec(), b"two".to_vec()],
+            ];
+            for i in 0..40u32 {
+                paths.push(vec![format!("dir-{i:02}").into_bytes()]);
+            }
+
+            let to_layer_path = |segs: &[Vec<u8>]| -> Vec<Vec<u8>> {
+                let mut full = Vec::with_capacity(segs.len() + 1);
+                full.push(ROOT_PATH_SEGMENT.as_bytes().to_vec());
+                full.extend_from_slice(segs);
+                full
+            };
+
+            for segs in &paths {
+                let full = to_layer_path(segs);
+                let refs: Vec<&[u8]> = full.iter().map(Vec::as_slice).collect();
+                let sync_prefix = ops::create_or_open(&mut sync_raw, &refs, true, &mut sync_rng)
+                    .unwrap()
+                    .unwrap();
+                let async_prefix =
+                    ops::create_or_open_async(&mut async_raw, &refs, true, &mut async_rng)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(sync_prefix, async_prefix);
+
+                // Write a data row under each allocated directory.
+                let mut data_key = sync_prefix;
+                data_key.extend_from_slice(b"payload");
+                sync_raw.insert(&data_key, b"value").unwrap();
+                async_raw.insert(&data_key, b"value").await.unwrap();
+            }
+
+            assert_eq!(
+                *sync_raw.map.borrow(),
+                *async_raw.map.lock().unwrap(),
+                "raw maps must match byte-for-byte after nested creates and HCA window advance"
+            );
+
+            // Remove nested and leaf subtrees in the same order.
+            for target in [
+                vec![b"alpha".to_vec()],
+                vec![b"nested".to_vec(), b"one".to_vec()],
+                vec![b"dir-15".to_vec()],
+                vec![b"missing".to_vec()],
+            ] {
+                let full = to_layer_path(&target);
+                let refs: Vec<&[u8]> = full.iter().map(Vec::as_slice).collect();
+                let sync_removed = ops::remove_dir(&mut sync_raw, &refs).unwrap();
+                let async_removed = ops::remove_dir_async(&mut async_raw, &refs).await.unwrap();
+                assert_eq!(sync_removed, async_removed);
+            }
+
+            assert_eq!(
+                *sync_raw.map.borrow(),
+                *async_raw.map.lock().unwrap(),
+                "raw maps must match byte-for-byte after recursive removals"
+            );
+
+            // Recreate a removed nested path and verify identical state and validation.
+            let recreate = to_layer_path(&[b"alpha".to_vec(), b"beta".to_vec()]);
+            let refs: Vec<&[u8]> = recreate.iter().map(Vec::as_slice).collect();
+            let sp = ops::create_or_open(&mut sync_raw, &refs, true, &mut sync_rng).unwrap();
+            let ap = ops::create_or_open_async(&mut async_raw, &refs, true, &mut async_rng)
+                .await
+                .unwrap();
+            assert_eq!(sp, ap);
+            assert_eq!(*sync_raw.map.borrow(), *async_raw.map.lock().unwrap());
+            assert_eq!(
+                ops::validate(&sync_raw).unwrap(),
+                ops::validate_async(&async_raw).await.unwrap()
+            );
+        }
     }
 }

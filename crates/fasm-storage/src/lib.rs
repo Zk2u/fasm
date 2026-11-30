@@ -43,8 +43,9 @@
 //!   `dir_exists` / `remove_dir`), the [`flatdir`] module (the flat
 //!   directory layout — a verbatim port of FoundationDB's `DirectoryLayer`:
 //!   tuple encoding, row layouts, HCA, directory ops) and the
-//!   [`flatengine`] module (the layout engine over a [`RawKv`] view that
-//!   the flat backends share).
+//!   [`flatengine`] module (the synchronous [`FlatEngine`] over [`RawKv`] and
+//!   asynchronous [`AsyncFlatEngine`] over [`AsyncRawKv`] that the flat
+//!   backends share).
 //! - `kv_store_tests!` (feature `test-utils`) — the conformance suite every
 //!   backend must pass, so key schemas can be written once against one set of
 //!   ordering and bound answers.
@@ -54,12 +55,15 @@
 //! The trait and the plumbing live here; the concrete backends live in sibling
 //! crates: `fasm-storage-btreemap` (in-memory, tests and simulations only),
 //! `fasm-storage-redb`, `fasm-storage-fdb`, and `fasm-storage-indexeddb`
-//! (browser, `wasm32-unknown-unknown`). The IndexedDB backend captures a full
-//! snapshot per session or reader, reuses `FlatEngine`, and applies each write
-//! buffer in one revision-fenced readwrite commit using `?Send` browser futures.
-//! The conformance suite runs in the browser through its `test_attr`
-//! arm. The target-aware portability markers preserve the native backends'
-//! thread-safety contract while allowing browser storage handles and futures.
+//! (browser, `wasm32-unknown-unknown`). The IndexedDB backend pins each
+//! session or reader to the database revision on open, serves reads and
+//! bounded range scans directly from IndexedDB against that revision fence
+//! through [`AsyncFlatEngine`], buffers session writes and range deletes
+//! locally, and applies them in one revision-fenced readwrite commit using
+//! `?Send` browser futures. The conformance suite runs in the browser through
+//! its `test_attr` arm. The target-aware portability markers preserve the
+//! native backends' thread-safety contract while allowing browser storage
+//! handles and futures.
 //!
 //! ## Example
 //!
@@ -112,12 +116,12 @@ mod tests;
 
 pub use commit::Commit;
 pub use error::RetryableStorageError;
-pub use flatengine::{DataBounds, FlatEngine, FlatError};
+pub use flatengine::{AsyncFlatEngine, DataBounds, FlatEngine, FlatError};
 pub use key::{Key, KeyError, validate_dir};
 pub use keyspace::{bound_as_slice, bound_to_owned, is_empty_range, next_prefix, prefix_range};
 pub use maybe_send::{MaybeSend, MaybeSync};
 pub use nav::KvDirNav;
-pub use rawkv::RawKv;
+pub use rawkv::{AsyncRawKv, RawKv};
 pub use scoped::ScopedKvStore;
 pub use store::KvStore;
 pub use stream::{KvPair, KvStream};

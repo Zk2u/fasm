@@ -6,23 +6,42 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use fasm_storage::KvPair;
 use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{
-    Event, IdbDatabase, IdbFactory, IdbOpenDbRequest, IdbRequest, IdbTransaction,
-    IdbTransactionMode,
+    Event, IdbCursorDirection, IdbDatabase, IdbFactory, IdbOpenDbRequest, IdbRequest,
+    IdbTransaction, IdbTransactionMode,
 };
 
 use crate::{
     IndexedDbError, IndexedDbReader, IndexedDbTransaction, Revision,
     idb::{
-        DetachedId, KV_STORE, META_STORE, REVISION_KEY, RequestFuture, SCHEMA_VERSION,
-        TransactionEnd, TransactionOutcome, bytes_from_js, detach, dom_error, global_factory,
-        log_detached_failure, read_cursor_page, release, revision_from_js, revision_to_js,
+        DetachedId, KV_STORE, KeyRange, META_STORE, REVISION_KEY, RequestFuture, SCHEMA_VERSION,
+        TransactionEnd, TransactionOutcome, bytes_from_js, bytes_to_js, detach, dom_error,
+        global_factory, key_range, log_detached_failure, read_cursor_page, release,
+        revision_from_js, revision_to_js,
     },
     operation::{OperationReceiver, OperationSender},
-    overlay::Rows,
+    overlay::HalfOpenRange,
 };
+
+/// One bounded, revision-fenced cursor page read from IndexedDB.
+pub(crate) struct FencedPage {
+    pub(crate) rows: Vec<KvPair>,
+    pub(crate) exhausted: bool,
+}
+
+/// Test-only counters tracking actual IndexedDB requests issued on a connection.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdbReadStats {
+    pub meta_reads: usize,
+    pub kv_point_reads: usize,
+    pub kv_key_reads: usize,
+    pub kv_cursor_opens: usize,
+    pub kv_cursor_rows: usize,
+}
 
 type EventHandler = RefCell<Option<Closure<dyn FnMut(Event)>>>;
 
@@ -96,31 +115,90 @@ impl IndexedDbStore {
         self.inner.closed.get()
     }
 
-    /// Captures all raw rows and their revision for one state transition.
+    /// Opens a state-transition session pinned to the current database revision.
     ///
-    /// This costs a full database read and an owned copy in memory. Reads stay
-    /// stable for the session's lifetime; commit checks the captured revision
-    /// before applying only the buffered changes. Concurrent commits, even to
-    /// unrelated directories, make this session's commit return `Conflict`.
+    /// Opening performs a single readonly point read of `meta/revision` and
+    /// retains O(1) memory; it never scans the `kv` object store. Subsequent
+    /// reads and scans verify that the revision still matches before returning
+    /// data, and commit checks and advances the revision atomically with the
+    /// buffered writes and range deletes. Concurrent commits, even to unrelated
+    /// directories, invalidate this session with [`IndexedDbError::Conflict`].
     pub async fn transaction(&self) -> Result<IndexedDbTransaction, IndexedDbError> {
-        let (rows, expected) = self.snapshot().await?;
-        Ok(IndexedDbTransaction::new(self.clone(), expected, rows))
+        let expected = self.read_revision().await?;
+        Ok(IndexedDbTransaction::new(self.clone(), expected))
     }
 
-    /// Captures a read-only snapshot of the whole database.
+    /// Opens a read-only handle pinned to the current database revision.
     ///
-    /// Reads and scans remain stable across later commits. Call this method
-    /// again to refresh; opening a reader performs a full database read and
-    /// retains an owned copy until the reader is dropped.
+    /// Opening performs a single readonly point read of `meta/revision` and
+    /// retains O(1) memory; it never scans the `kv` object store. Every read,
+    /// existence probe, bounded scan page, and directory query verifies that
+    /// the revision still matches, returning [`IndexedDbError::Conflict`] if
+    /// another writer committed. Call this method again to read at a newer
+    /// revision.
     pub async fn reader(&self) -> Result<IndexedDbReader, IndexedDbError> {
-        let (rows, _) = self.snapshot().await?;
-        Ok(IndexedDbReader::new(self.clone(), rows))
+        let expected = self.read_revision().await?;
+        Ok(IndexedDbReader::new(self.clone(), expected))
     }
 
-    async fn snapshot(&self) -> Result<(Rows, Revision), IndexedDbError> {
-        // Enqueue BOTH requests and install ALL handlers before the first
-        // await. They share one readonly transaction over kv + meta, so the
-        // returned rows can never be paired with a different revision.
+    #[cfg(test)]
+    pub(crate) fn read_stats(&self) -> IdbReadStats {
+        self.inner.stats.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_read_stats(&self) {
+        self.inner.stats.set(IdbReadStats::default());
+    }
+
+    #[cfg(test)]
+    fn record_stats(&self, update: impl FnOnce(&mut IdbReadStats)) {
+        let mut stats = self.inner.stats.get();
+        update(&mut stats);
+        self.inner.stats.set(stats);
+    }
+
+    /// Reads the current revision fence in a single-key readonly `meta`
+    /// transaction.
+    pub(crate) async fn read_revision(&self) -> Result<Revision, IndexedDbError> {
+        let transaction = self.begin(IdbTransactionMode::Readonly, Scope::Meta)?;
+        let outcome = TransactionOutcome::new(transaction.clone());
+        let metadata = transaction
+            .object_store(META_STORE)
+            .map_err(|v| dom_error(&v))?;
+        let request = RequestFuture::new(
+            metadata
+                .get(&JsValue::from_str(REVISION_KEY))
+                .map_err(|v| dom_error(&v))?,
+        );
+        #[cfg(test)]
+        self.record_stats(|stats| stats.meta_reads += 1);
+
+        let value = request.await;
+        readonly_result(outcome.await)?;
+        revision_from_js(&value?)
+    }
+
+    /// Verifies that the database revision still equals `expected`.
+    pub(crate) async fn check_revision(&self, expected: Revision) -> Result<(), IndexedDbError> {
+        let actual = self.read_revision().await?;
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(IndexedDbError::Conflict)
+        }
+    }
+
+    /// Performs one revision-fenced point read of `key` in a single readonly
+    /// `KvAndMeta` transaction.
+    pub(crate) async fn fenced_get(
+        &self,
+        expected: Revision,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, IndexedDbError> {
+        // Enqueue both requests and install all handlers before the first
+        // await so `meta/revision` and `kv.get(key)` share one atomic readonly
+        // IndexedDB snapshot.
         let transaction = self.begin(IdbTransactionMode::Readonly, Scope::KvAndMeta)?;
         let outcome = TransactionOutcome::new(transaction.clone());
         let metadata = transaction
@@ -129,33 +207,148 @@ impl IndexedDbStore {
         let kv = transaction
             .object_store(KV_STORE)
             .map_err(|v| dom_error(&v))?;
-        let revision = RequestFuture::new(
+        let rev_req = RequestFuture::new(
             metadata
                 .get(&JsValue::from_str(REVISION_KEY))
                 .map_err(|v| dom_error(&v))?,
         );
-        let cursor = read_cursor_page(kv.open_cursor().map_err(|v| dom_error(&v))?, usize::MAX);
-        let revision = revision.await;
-        let page = cursor.await;
+        let val_req = RequestFuture::new(kv.get(&bytes_to_js(key)).map_err(|v| dom_error(&v))?);
+        #[cfg(test)]
+        self.record_stats(|stats| {
+            stats.meta_reads += 1;
+            stats.kv_point_reads += 1;
+        });
+
+        let rev_js = rev_req.await;
+        let val_js = val_req.await;
         readonly_result(outcome.await)?;
-        let expected = revision_from_js(&revision?)?;
-        let page = page?;
-        if !page.exhausted {
-            return Err(IndexedDbError::Corrupt {
-                detail: "snapshot cursor did not exhaust the database".to_owned(),
-            });
+
+        let actual = revision_from_js(&rev_js?)?;
+        if actual != expected {
+            return Err(IndexedDbError::Conflict);
         }
-        let mut rows = Rows::new();
-        for (key, value) in page.rows {
-            let key = bytes_from_js(&key, "key")?;
-            let value = bytes_from_js(&value, "value")?;
-            if rows.insert(key, value).is_some() {
-                return Err(IndexedDbError::Corrupt {
-                    detail: "duplicate binary key in snapshot".to_owned(),
+        let value = val_js?;
+        if value.is_undefined() || value.is_null() {
+            Ok(None)
+        } else {
+            bytes_from_js(&value, "value").map(Some)
+        }
+    }
+
+    /// Performs one revision-fenced key-only existence check for `key` in a
+    /// single readonly `KvAndMeta` transaction without transferring value bytes.
+    pub(crate) async fn fenced_exists(
+        &self,
+        expected: Revision,
+        key: &[u8],
+    ) -> Result<bool, IndexedDbError> {
+        let transaction = self.begin(IdbTransactionMode::Readonly, Scope::KvAndMeta)?;
+        let outcome = TransactionOutcome::new(transaction.clone());
+        let metadata = transaction
+            .object_store(META_STORE)
+            .map_err(|v| dom_error(&v))?;
+        let kv = transaction
+            .object_store(KV_STORE)
+            .map_err(|v| dom_error(&v))?;
+        let rev_req = RequestFuture::new(
+            metadata
+                .get(&JsValue::from_str(REVISION_KEY))
+                .map_err(|v| dom_error(&v))?,
+        );
+        let key_req = RequestFuture::new(kv.get_key(&bytes_to_js(key)).map_err(|v| dom_error(&v))?);
+        #[cfg(test)]
+        self.record_stats(|stats| {
+            stats.meta_reads += 1;
+            stats.kv_key_reads += 1;
+        });
+
+        let rev_js = rev_req.await;
+        let key_js = key_req.await;
+        readonly_result(outcome.await)?;
+
+        let actual = revision_from_js(&rev_js?)?;
+        if actual != expected {
+            return Err(IndexedDbError::Conflict);
+        }
+        let found = key_js?;
+        Ok(!(found.is_undefined() || found.is_null()))
+    }
+
+    /// Reads at most `page_size` rows from `range` in direction `forward`,
+    /// atomically fenced against `expected` inside one readonly `KvAndMeta`
+    /// transaction.
+    pub(crate) async fn fenced_scan_page(
+        &self,
+        expected: Revision,
+        range: &HalfOpenRange,
+        forward: bool,
+        page_size: usize,
+    ) -> Result<FencedPage, IndexedDbError> {
+        let (start, end) = range.as_bounds();
+        let query: JsValue = match key_range(start, end)? {
+            KeyRange::Empty => {
+                self.check_revision(expected).await?;
+                return Ok(FencedPage {
+                    rows: Vec::new(),
+                    exhausted: true,
                 });
             }
+            KeyRange::All => JsValue::UNDEFINED,
+            KeyRange::Bounded(idb_range) => idb_range.into(),
+        };
+        let direction = if forward {
+            IdbCursorDirection::Next
+        } else {
+            IdbCursorDirection::Prev
+        };
+
+        let transaction = self.begin(IdbTransactionMode::Readonly, Scope::KvAndMeta)?;
+        let outcome = TransactionOutcome::new(transaction.clone());
+        let metadata = transaction
+            .object_store(META_STORE)
+            .map_err(|v| dom_error(&v))?;
+        let kv = transaction
+            .object_store(KV_STORE)
+            .map_err(|v| dom_error(&v))?;
+        let rev_req = RequestFuture::new(
+            metadata
+                .get(&JsValue::from_str(REVISION_KEY))
+                .map_err(|v| dom_error(&v))?,
+        );
+        let cursor_req = read_cursor_page(
+            kv.open_cursor_with_range_and_direction(&query, direction)
+                .map_err(|v| dom_error(&v))?,
+            page_size.max(1),
+        );
+        #[cfg(test)]
+        self.record_stats(|stats| {
+            stats.meta_reads += 1;
+            stats.kv_cursor_opens += 1;
+        });
+
+        let rev_js = rev_req.await;
+        let page = cursor_req.await;
+        readonly_result(outcome.await)?;
+
+        let actual = revision_from_js(&rev_js?)?;
+        if actual != expected {
+            return Err(IndexedDbError::Conflict);
         }
-        Ok((rows, expected))
+        let page = page?;
+        #[cfg(test)]
+        self.record_stats(|stats| stats.kv_cursor_rows += page.rows.len());
+
+        let mut rows = Vec::with_capacity(page.rows.len());
+        for (key, value) in page.rows {
+            rows.push(KvPair {
+                key: bytes_from_js(&key, "key")?,
+                value: bytes_from_js(&value, "value")?,
+            });
+        }
+        Ok(FencedPage {
+            rows,
+            exhausted: page.exhausted,
+        })
     }
 
     pub(crate) fn database(&self) -> Result<&IdbDatabase, IndexedDbError> {
@@ -282,6 +475,8 @@ struct Connection {
     name: String,
     database: IdbDatabase,
     closed: Cell<bool>,
+    #[cfg(test)]
+    stats: Cell<IdbReadStats>,
     versionchange: Option<Closure<dyn FnMut(Event)>>,
     close: Option<Closure<dyn FnMut(Event)>>,
 }
@@ -311,6 +506,8 @@ impl Connection {
                 name,
                 database,
                 closed: Cell::new(false),
+                #[cfg(test)]
+                stats: Cell::new(IdbReadStats::default()),
                 versionchange: Some(versionchange),
                 close: Some(close),
             }

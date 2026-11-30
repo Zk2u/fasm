@@ -128,7 +128,7 @@ async fn unbounded_clear_tombstones_every_committed_key() -> Result<(), IndexedD
     assert_eq!(session.get(&[], b"a").await?, None);
     assert_eq!(session.get(&[], b"b").await?, None);
     assert_eq!(session.get(&[], b"c").await?, None);
-    assert_eq!(session.pending_len(), 3);
+    assert_eq!(session.pending_len(), 1);
 
     drop(session);
     drop(store);
@@ -166,7 +166,7 @@ async fn clear_tombstones_buffered_and_committed_keys() -> Result<(), IndexedDbE
 
     assert_eq!(session.get(&[], b"a").await?, None);
     assert_eq!(session.get(&[], b"b").await?, None);
-    assert_eq!(session.pending_len(), 2);
+    assert_eq!(session.pending_len(), 1);
 
     drop(session);
     drop(store);
