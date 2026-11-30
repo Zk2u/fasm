@@ -100,10 +100,11 @@ async fn revision(store: &IndexedDbStore) -> Result<Revision, IndexedDbError> {
     Ok(store.transaction().await?.expected_revision())
 }
 
-fn root_raw_key(session: &IndexedDbTransaction, key: &[u8]) -> Vec<u8> {
+async fn root_raw_key(session: &IndexedDbTransaction, key: &[u8]) -> Vec<u8> {
     let mut raw = session
         .engine
         .prefix_of(&[])
+        .await
         .unwrap()
         .expect("root was allocated");
     raw.extend_from_slice(key);
@@ -368,8 +369,9 @@ async fn asynchronous_request_failure_rolls_back_every_write() -> Result<(), Ind
     let mut session = store.transaction().await?;
     session.set(&[], b"k", b"new").await?;
     session.set(&[], b"m", b"value").await?;
+    let raw_k = root_raw_key(&session, b"k").await;
     session.inject_faults(FaultInjection {
-        fail_request_of: Some(root_raw_key(&session, b"k")),
+        fail_request_of: Some(raw_k),
         ..FaultInjection::default()
     });
     let error = session
@@ -401,8 +403,9 @@ async fn synchronous_enqueue_throw_aborts_without_writes() -> Result<(), Indexed
     let mut session = store.transaction().await?;
     session.set(&[], b"k", b"v").await?;
     session.set(&[], b"m", b"v").await?;
+    let raw_k = root_raw_key(&session, b"k").await;
     session.inject_faults(FaultInjection {
-        fail_enqueue_of: Some(root_raw_key(&session, b"k")),
+        fail_enqueue_of: Some(raw_k),
         ..FaultInjection::default()
     });
 
@@ -454,8 +457,9 @@ async fn failed_abort_after_enqueue_throw_has_unknown_outcome() -> Result<(), In
     let store = IndexedDbStore::open(&name).await?;
     let mut session = store.transaction().await?;
     session.set(&[], b"k", b"v").await?;
+    let raw_k = root_raw_key(&session, b"k").await;
     session.inject_faults(FaultInjection {
-        fail_enqueue_of: Some(root_raw_key(&session, b"k")),
+        fail_enqueue_of: Some(raw_k),
         fail_abort: true,
         ..FaultInjection::default()
     });
@@ -485,10 +489,10 @@ async fn partial_enqueue_with_failed_abort_has_unknown_outcome() -> Result<(), I
     let mut session = store.transaction().await?;
     session.set(&[], b"a", b"written").await?;
     session.set(&[], b"k", b"not-written").await?;
-    let raw_a = root_raw_key(&session, b"a");
-    let raw_k = root_raw_key(&session, b"k");
+    let raw_a = root_raw_key(&session, b"a").await;
+    let raw_k = root_raw_key(&session, b"k").await;
     session.inject_faults(FaultInjection {
-        fail_enqueue_of: Some(root_raw_key(&session, b"k")),
+        fail_enqueue_of: Some(raw_k.clone()),
         fail_abort: true,
         ..FaultInjection::default()
     });
@@ -522,8 +526,9 @@ async fn conversion_failure_happens_before_transaction() -> Result<(), IndexedDb
     let store = IndexedDbStore::open(&name).await?;
     let mut session = store.transaction().await?;
     session.set(&[], b"k", b"v").await?;
+    let raw_k = root_raw_key(&session, b"k").await;
     session.inject_faults(FaultInjection {
-        fail_conversion_of: Some(root_raw_key(&session, b"k")),
+        fail_conversion_of: Some(raw_k),
         ..FaultInjection::default()
     });
 
@@ -544,7 +549,7 @@ async fn corrupt_revision_aborts_instead_of_false_success() -> Result<(), Indexe
     let store = IndexedDbStore::open(&name).await?;
     let mut session = store.transaction().await?;
     session.set(&[], b"k", b"v").await?;
-    let raw_key = root_raw_key(&session, b"k");
+    let raw_key = root_raw_key(&session, b"k").await;
     put_raw_meta(&store, &JsValue::from_str("x")).await?;
 
     assert!(matches!(
@@ -566,7 +571,7 @@ async fn missing_revision_record_aborts_commit() -> Result<(), IndexedDbError> {
     let store = IndexedDbStore::open(&name).await?;
     let mut session = store.transaction().await?;
     session.set(&[], b"k", b"v").await?;
-    let raw_key = root_raw_key(&session, b"k");
+    let raw_key = root_raw_key(&session, b"k").await;
     delete_raw_meta(&store).await?;
 
     assert!(matches!(

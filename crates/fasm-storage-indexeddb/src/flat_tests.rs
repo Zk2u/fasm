@@ -1,4 +1,4 @@
-//! Browser integration tests for the shared directory engine over snapshots.
+//! Browser integration tests for the shared async directory engine over IndexedDB.
 
 use fasm_storage::{
     KeyError, KvDirNav, KvStore,
@@ -63,7 +63,9 @@ async fn first_write_initialises_all_root_metadata() -> Result<(), IndexedDbErro
         session.raw_read(VERSION_KEY).await?,
         Some(LAYOUT_VERSION.to_vec())
     );
-    ops::validate(session.engine.raw()).expect("shared directory layout validates");
+    ops::validate_async(session.engine.raw())
+        .await
+        .expect("shared directory layout validates");
     assert_eq!(session.get(&[], b"key").await?, Some(b"value".to_vec()));
 
     drop(session);

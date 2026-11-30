@@ -16,7 +16,7 @@ use core::ops::Bound;
 use rand::RngExt;
 
 use crate::flatdir::error::FlatError;
-use crate::flatdir::hca::allocate;
+use crate::flatdir::hca::{allocate, allocate_async};
 use crate::flatdir::layout::{
     COUNTERS_BASE, LAYER_TAG, LAYOUT_VERSION, NODE_PREFIX, RECENT_BASE, ROOT_NODE, VERSION_KEY,
     child_key, children_key_range, data_region, layer_key, node_key_range, node_subspace,
@@ -24,7 +24,9 @@ use crate::flatdir::layout::{
 };
 use crate::flatdir::tuple::{self, unpack_child_name, unpack_i64_full};
 use crate::keyspace::next_prefix;
-use crate::rawkv::RawKv;
+use crate::maybe_send::MaybeSend;
+use crate::rawkv::{AsyncRawKv, RawKv};
+use crate::stream::KvPair;
 
 /// Convert an owned bound pair into references (the `RawKv` bound type).
 pub(crate) fn bounds_ref(b: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> (Bound<&[u8]>, Bound<&[u8]>) {
@@ -39,6 +41,186 @@ fn bound_ref1(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
     }
 }
 
+/// Validate the raw value stored at [`VERSION_KEY`].
+///
+/// Returns `Ok(true)` when a compatible version row is present, `Ok(false)`
+/// when the row is absent (fresh store), and `Err(FlatError::Foreign)` when
+/// the value is malformed or names a version this layout does not read.
+fn validate_version_value<E>(value: Option<&[u8]>) -> Result<bool, FlatError<E>> {
+    match value {
+        None => Ok(false),
+        Some(v) => match parse_version(v) {
+            None => Err(FlatError::Foreign),
+            Some((major, minor, _)) => {
+                if major > 1 || minor > 0 {
+                    Err(FlatError::Foreign)
+                } else {
+                    Ok(true)
+                }
+            }
+        },
+    }
+}
+
+fn node_containing_range(prefix: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut key_after = prefix.to_vec();
+    key_after.push(0);
+    let range_end = {
+        let mut k = NODE_PREFIX.to_vec();
+        k.extend_from_slice(&tuple::pack_bytes(&key_after));
+        k
+    };
+    let mut scan_start = NODE_PREFIX.to_vec();
+    scan_start.push(0);
+    (scan_start, range_end)
+}
+
+fn prev_node_contains_prefix(row: &KvPair, prefix: &[u8]) -> bool {
+    let rel = &row.key[NODE_PREFIX.len()..];
+    tuple::first_element_payload(rel).is_some_and(|prev| prefix.starts_with(&prev))
+}
+
+fn node_subspace_probe_range(prefix: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let ns_start = {
+        let mut k = NODE_PREFIX.to_vec();
+        k.extend_from_slice(&tuple::pack_bytes(prefix));
+        k
+    };
+    let ns_end = {
+        let mut k = NODE_PREFIX.to_vec();
+        k.extend_from_slice(&tuple::pack_bytes(&next_prefix(prefix).expect(
+            "next_prefix fails only on all-0xFF; allocated prefixes start 0x0c..=0x1c",
+        )));
+        k
+    };
+    (ns_start, ns_end)
+}
+
+fn prefix_data_probe_range(prefix: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut start = prefix.to_vec();
+    start.push(0x00);
+    let mut end = prefix.to_vec();
+    end.push(0xFF);
+    end.push(0x00);
+    (start, end)
+}
+
+fn unpack_child_rows<E>(node: &[u8], rows: &[KvPair]) -> Result<Vec<String>, FlatError<E>> {
+    let mut names = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = &row.key;
+        if !key.starts_with(node) {
+            return Err(FlatError::Corrupt);
+        }
+        let rel = &key[node.len()..];
+        names.push(unpack_child_name(rel).ok_or(FlatError::Corrupt)?);
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn validate_scanned_rows<E>(
+    node_rows: &[KvPair],
+    data_rows_scan: &[KvPair],
+) -> Result<(usize, usize), FlatError<E>> {
+    let mut data_rows = 0usize;
+    let mut child_rows = 0usize;
+    let mut layer_rows: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+    let mut child_targets: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+    let mut all_live: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+
+    for row in node_rows {
+        let key = &row.key;
+        let value = &row.value;
+        if key == VERSION_KEY {
+            let (major, minor, _patch) = parse_version(value).ok_or(FlatError::Foreign)?;
+            if major > 1 || minor > 0 {
+                // The same gate as `check_version_read`: a foreign
+                // version row is not a healthy layout, even when it
+                // parses.
+                return Err(FlatError::Foreign);
+            }
+            continue;
+        }
+        if key.starts_with(COUNTERS_BASE) {
+            unpack_i64_full(&key[COUNTERS_BASE.len()..]).ok_or(FlatError::Corrupt)?;
+            if value.len() != 8 {
+                return Err(FlatError::Corrupt);
+            }
+            continue;
+        }
+        if key.starts_with(RECENT_BASE) {
+            unpack_i64_full(&key[RECENT_BASE.len()..]).ok_or(FlatError::Corrupt)?;
+            if !value.is_empty() {
+                return Err(FlatError::Corrupt);
+            }
+            continue;
+        }
+        // A node row: NODE_PREFIX ‖ BYTES(P) ‖ row. The root node's P is
+        // the reserved byte [0xFE] (not an HCA allocation); every other
+        // node's P is a packed i64. A key that does not start with the
+        // node prefix is not a node row: foreign content.
+        if !key.starts_with(NODE_PREFIX) {
+            return Err(FlatError::Foreign);
+        }
+        let rel = &key[NODE_PREFIX.len()..];
+        let (escaped, row_rel) = split_node_row(rel).ok_or(FlatError::Foreign)?;
+        // `split_node_row` returns the escaped payload for the row-offset
+        // arithmetic; the prefix itself must be unescaped before
+        // unpacking — a packed prefix whose big-endian payload contains a
+        // `0x00` byte (e.g. 256, 512, 65536) escapes to `0x00 0xFF`
+        // inside the node key.
+        let prefix: Vec<u8> = if escaped == [0xFE] {
+            vec![0xFE]
+        } else {
+            let raw_prefix = tuple::first_element_payload(rel).ok_or(FlatError::Foreign)?;
+            unpack_i64_full(&raw_prefix)
+                .map(tuple::pack_i64)
+                .ok_or(FlatError::Corrupt)?
+        };
+        // The BYTES element re-packs canonically: a node row's leading
+        // element is the canonical packing of P.
+        let expected_node = node_subspace(&prefix);
+        if key.len() < expected_node.len() || !key.starts_with(&expected_node) {
+            return Err(FlatError::Corrupt);
+        }
+        if row_rel == LAYER_TAG {
+            if !value.is_empty() {
+                return Err(FlatError::Corrupt);
+            }
+            layer_rows.insert(prefix.clone());
+            all_live.insert(prefix);
+            continue;
+        }
+        // A child row: INT(0) ‖ STRING(name), value = child prefix.
+        let _name = unpack_child_name(row_rel).ok_or(FlatError::Corrupt)?;
+        let child_prefix = unpack_i64_full(value)
+            .map(tuple::pack_i64)
+            .ok_or(FlatError::Corrupt)?;
+        child_rows += 1;
+        all_live.insert(prefix);
+        all_live.insert(child_prefix.clone());
+        child_targets.insert(child_prefix);
+    }
+    // Every node that is a child's target must have its layer row.
+    for target in &child_targets {
+        if !layer_rows.contains(target) {
+            return Err(FlatError::Corrupt);
+        }
+    }
+    for row in data_rows_scan {
+        let key = &row.key;
+        let Some(p) = data_key_prefix(key) else {
+            return Err(FlatError::Foreign);
+        };
+        if !all_live.contains(p) {
+            return Err(FlatError::Corrupt);
+        }
+        data_rows += 1;
+    }
+    Ok((data_rows, child_rows))
+}
+
 /// Read and enforce the store's version row (the layer's `check_version`,
 /// verbatim):
 ///
@@ -50,13 +232,11 @@ fn bound_ref1(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 ///   [`FlatError::Foreign`] (the layer calls it "incorrect version
 ///   length").
 pub fn check_version<R: RawKv>(raw: &mut R, allow_create: bool) -> Result<(), FlatError<R::Error>> {
-    check_version_read(raw)?;
-    if allow_create {
+    let present = validate_version_value(raw.get(VERSION_KEY)?.as_deref())?;
+    if allow_create && !present {
         // The fresh-store branch: the layer's `initialize_directory`
         // (1.0.0, little-endian).
-        if raw.get(VERSION_KEY)?.is_none() {
-            raw.insert(VERSION_KEY, LAYOUT_VERSION)?;
-        }
+        raw.insert(VERSION_KEY, LAYOUT_VERSION)?;
     }
     Ok(())
 }
@@ -65,19 +245,8 @@ pub fn check_version<R: RawKv>(raw: &mut R, allow_create: bool) -> Result<(), Fl
 /// without writing it. Read operations pay this one point read per
 /// call (the layer's per-entry-point cost).
 pub fn check_version_read<R: RawKv>(raw: &R) -> Result<(), FlatError<R::Error>> {
-    match raw.get(VERSION_KEY)? {
-        None => Ok(()),
-        Some(v) => match parse_version(&v) {
-            None => Err(FlatError::Foreign),
-            Some((major, minor, _)) => {
-                if major > 1 || minor > 0 {
-                    Err(FlatError::Foreign)
-                } else {
-                    Ok(())
-                }
-            }
-        },
-    }
+    validate_version_value(raw.get(VERSION_KEY)?.as_deref())?;
+    Ok(())
 }
 
 /// Find the allocated prefix of the node at `path` (the layer's `find`,
@@ -158,45 +327,22 @@ pub fn is_prefix_free<R: RawKv>(raw: &R, prefix: &[u8]) -> Result<bool, FlatErro
     // candidate's position in the node region. FDB reverse-scans with
     // limit 1; the flat view scans ascending and takes the last.
     {
-        let mut key_after = prefix.to_vec();
-        key_after.push(0);
-        let range_end = {
-            let mut k = NODE_PREFIX.to_vec();
-            k.extend_from_slice(&tuple::pack_bytes(&key_after));
-            k
-        };
-        let mut scan_start = NODE_PREFIX.to_vec();
-        scan_start.push(0);
+        let (scan_start, range_end) = node_containing_range(prefix);
         let rows = raw.scan(
             Bound::Included(scan_start.as_slice()),
             Bound::Excluded(range_end.as_slice()),
             true,
         )?;
-        if let Some(row) = rows.last() {
-            let key = &row.key;
-            let rel = &key[NODE_PREFIX.len()..];
-            if let Some(prev) = tuple::first_element_payload(rel)
-                && prefix.starts_with(&prev)
-            {
-                return Ok(false);
-            }
+        if let Some(row) = rows.last()
+            && prev_node_contains_prefix(row, prefix)
+        {
+            return Ok(false);
         }
     }
     // (b) the candidate's own node subspace must be empty, over the
     // layer's exact range [BYTES(P), BYTES(strinc(P))).
     {
-        let ns_start = {
-            let mut k = NODE_PREFIX.to_vec();
-            k.extend_from_slice(&tuple::pack_bytes(prefix));
-            k
-        };
-        let ns_end = {
-            let mut k = NODE_PREFIX.to_vec();
-            k.extend_from_slice(&tuple::pack_bytes(&next_prefix(prefix).expect(
-                "next_prefix fails only on all-0xFF; allocated prefixes start 0x0c..=0x1c",
-            )));
-            k
-        };
+        let (ns_start, ns_end) = node_subspace_probe_range(prefix);
         let rows = raw.scan(
             Bound::Included(ns_start.as_slice()),
             Bound::Excluded(ns_end.as_slice()),
@@ -213,11 +359,7 @@ pub fn prefix_data_region_occupied<R: RawKv>(
     raw: &R,
     prefix: &[u8],
 ) -> Result<bool, FlatError<R::Error>> {
-    let mut start = prefix.to_vec();
-    start.push(0x00);
-    let mut end = prefix.to_vec();
-    end.push(0xFF);
-    end.push(0x00);
+    let (start, end) = prefix_data_probe_range(prefix);
     Ok(!raw
         .scan(
             Bound::Included(start.as_slice()),
@@ -286,17 +428,7 @@ pub fn list_children<R: RawKv>(raw: &R, prefix: &[u8]) -> Result<Vec<String>, Fl
     let r = children_key_range(&node);
     let (s, e) = bounds_ref(&r);
     let rows = raw.scan(s, e, true)?;
-    let mut names = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let key = &row.key;
-        if !key.starts_with(&node) {
-            return Err(FlatError::Corrupt);
-        }
-        let rel = &key[node.len()..];
-        names.push(unpack_child_name(rel).ok_or(FlatError::Corrupt)?);
-    }
-    names.sort();
-    Ok(names)
+    unpack_child_rows(&node, &rows)
 }
 
 /// Remove the directory at `path` and its entire subtree (the layer's
@@ -323,7 +455,7 @@ pub fn remove_dir<R: RawKv>(raw: &mut R, path: &[&[u8]]) -> Result<bool, FlatErr
     // its absence. `find` of the empty path answers the root node, so a
     // single-segment path clears the child row the layer holds under the
     // root node — the same row the create path wrote.
-    let (last, parent_path) = path.split_last().unwrap();
+    let (last, parent_path) = path.split_last().expect("empty path rejected above");
     if let Some(parent_prefix) = find(raw, parent_path)? {
         let name = core::str::from_utf8(last).map_err(|_| FlatError::Corrupt)?;
         let parent_node = node_subspace(&parent_prefix);
@@ -367,11 +499,6 @@ fn remove_recursive<R: RawKv>(raw: &mut R, prefix: &[u8]) -> Result<(), FlatErro
 /// malformed row, `Err(FlatError::Foreign)` on content the layout does
 /// not own (a row that classifies into no kind).
 pub fn validate<R: RawKv>(raw: &R) -> Result<(usize, usize), FlatError<R::Error>> {
-    let mut data_rows = 0usize;
-    let mut child_rows = 0usize;
-    let mut layer_rows: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
-    let mut child_targets: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
-    let mut all_live: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
     let mut node_scan_start = NODE_PREFIX.to_vec();
     node_scan_start.push(0);
     // Unbounded end: the walk also covers node keys at or above
@@ -382,101 +509,269 @@ pub fn validate<R: RawKv>(raw: &R) -> Result<(usize, usize), FlatError<R::Error>
         Bound::Unbounded,
         true,
     )?;
-    for row in &node_rows {
-        let key = &row.key;
-        let value = &row.value;
-        if key == VERSION_KEY {
-            let (major, minor, _patch) = parse_version(value).ok_or(FlatError::Foreign)?;
-            if major > 1 || minor > 0 {
-                // The same gate as `check_version_read`: a foreign
-                // version row is not a healthy layout, even when it
-                // parses.
-                return Err(FlatError::Foreign);
-            }
-            continue;
-        }
-        if key.starts_with(COUNTERS_BASE) {
-            unpack_i64_full(&key[COUNTERS_BASE.len()..]).ok_or(FlatError::Corrupt)?;
-            if value.len() != 8 {
-                return Err(FlatError::Corrupt);
-            }
-            continue;
-        }
-        if key.starts_with(RECENT_BASE) {
-            unpack_i64_full(&key[RECENT_BASE.len()..]).ok_or(FlatError::Corrupt)?;
-            if !value.is_empty() {
-                return Err(FlatError::Corrupt);
-            }
-            continue;
-        }
-        // A node row: NODE_PREFIX ‖ BYTES(P) ‖ row. The root node's P is
-        // the reserved byte [0xFE] (not an HCA allocation); every other
-        // node's P is a packed i64. A key that does not start with the
-        // node prefix is not a node row: foreign content.
-        if !key.starts_with(NODE_PREFIX) {
-            return Err(FlatError::Foreign);
-        }
-        let rel = &key[NODE_PREFIX.len()..];
-        let (escaped, row_rel) = split_node_row(rel).ok_or(FlatError::Foreign)?;
-        // `split_node_row` returns the escaped payload for the row-offset
-        // arithmetic; the prefix itself must be unescaped before
-        // unpacking — a packed prefix whose big-endian payload contains a
-        // `0x00` byte (e.g. 256, 512, 65536) escapes to `0x00 0xFF`
-        // inside the node key.
-        let prefix: Vec<u8> = if escaped == [0xFE] {
-            vec![0xFE]
-        } else {
-            let raw_prefix = tuple::first_element_payload(rel).ok_or(FlatError::Foreign)?;
-            unpack_i64_full(&raw_prefix)
-                .map(tuple::pack_i64)
-                .ok_or(FlatError::Corrupt)?
-        };
-        // The BYTES element re-packs canonically: a node row's leading
-        // element is the canonical packing of P.
-        let expected_node = node_subspace(&prefix);
-        if key.len() < expected_node.len() || !key.starts_with(&expected_node) {
-            return Err(FlatError::Corrupt);
-        }
-        if row_rel == LAYER_TAG {
-            if !value.is_empty() {
-                return Err(FlatError::Corrupt);
-            }
-            layer_rows.insert(prefix.clone());
-            all_live.insert(prefix);
-            continue;
-        }
-        // A child row: INT(0) ‖ STRING(name), value = child prefix.
-        let _name = unpack_child_name(row_rel).ok_or(FlatError::Corrupt)?;
-        let child_prefix = unpack_i64_full(value)
-            .map(tuple::pack_i64)
-            .ok_or(FlatError::Corrupt)?;
-        child_rows += 1;
-        all_live.insert(prefix);
-        all_live.insert(child_prefix.clone());
-        child_targets.insert(child_prefix);
-    }
-    // Every node that is a child's target must have its layer row.
-    for target in &child_targets {
-        if !layer_rows.contains(target) {
-            return Err(FlatError::Corrupt);
-        }
-    }
     // The data region: every key below the node region must be a data
     // key resolving to a live directory. The unbounded start also covers
     // the empty key, which no data key can be.
     let data_end = vec![NODE_PREFIX[0], 0x00];
     let data_rows_scan = raw.scan(Bound::Unbounded, Bound::Excluded(data_end.as_slice()), true)?;
-    for row in &data_rows_scan {
-        let key = &row.key;
-        let Some(p) = data_key_prefix(key) else {
-            return Err(FlatError::Foreign);
+    validate_scanned_rows(&node_rows, &data_rows_scan)
+}
+
+// -- asynchronous counterparts over AsyncRawKv -----------------------------
+
+/// Asynchronous counterpart to [`check_version`].
+pub async fn check_version_async<R: AsyncRawKv>(
+    raw: &mut R,
+    allow_create: bool,
+) -> Result<(), FlatError<R::Error>> {
+    let present = validate_version_value(raw.get(VERSION_KEY).await?.as_deref())?;
+    if allow_create && !present {
+        raw.insert(VERSION_KEY, LAYOUT_VERSION).await?;
+    }
+    Ok(())
+}
+
+/// Asynchronous counterpart to [`check_version_read`].
+pub async fn check_version_read_async<R: AsyncRawKv>(raw: &R) -> Result<(), FlatError<R::Error>> {
+    validate_version_value(raw.get(VERSION_KEY).await?.as_deref())?;
+    Ok(())
+}
+
+/// Asynchronous counterpart to [`find`].
+pub async fn find_async<R: AsyncRawKv>(
+    raw: &R,
+    path: &[&[u8]],
+) -> Result<Option<Vec<u8>>, FlatError<R::Error>> {
+    if path.is_empty() {
+        return Ok(Some(NODE_PREFIX.to_vec()));
+    }
+    let mut node = ROOT_NODE.to_vec();
+    let mut prefix = NODE_PREFIX.to_vec();
+    for seg in path {
+        let name = core::str::from_utf8(seg).map_err(|_| FlatError::Corrupt)?;
+        let key = child_key(&node, name);
+        let Some(value) = raw.get(&key).await? else {
+            return Ok(None);
         };
-        if !all_live.contains(p) {
+        if unpack_i64_full(&value).is_none() {
             return Err(FlatError::Corrupt);
         }
-        data_rows += 1;
+        node = node_subspace(&value);
+        prefix = value;
     }
-    Ok((data_rows, child_rows))
+    Ok(Some(prefix))
+}
+
+/// Asynchronous counterpart to [`is_prefix_free`], using bounded limit-1 scans.
+pub async fn is_prefix_free_async<R: AsyncRawKv>(
+    raw: &R,
+    prefix: &[u8],
+) -> Result<bool, FlatError<R::Error>> {
+    if prefix.is_empty() || prefix.starts_with(NODE_PREFIX) {
+        return Ok(false);
+    }
+    {
+        let (scan_start, range_end) = node_containing_range(prefix);
+        let rows = raw
+            .scan(
+                Bound::Included(scan_start.as_slice()),
+                Bound::Excluded(range_end.as_slice()),
+                false,
+                Some(1),
+            )
+            .await?;
+        if let Some(row) = rows.first()
+            && prev_node_contains_prefix(row, prefix)
+        {
+            return Ok(false);
+        }
+    }
+    {
+        let (ns_start, ns_end) = node_subspace_probe_range(prefix);
+        let rows = raw
+            .scan(
+                Bound::Included(ns_start.as_slice()),
+                Bound::Excluded(ns_end.as_slice()),
+                true,
+                Some(1),
+            )
+            .await?;
+        Ok(rows.is_empty())
+    }
+}
+
+/// Asynchronous counterpart to [`prefix_data_region_occupied`], using a limit-1 scan.
+pub async fn prefix_data_region_occupied_async<R: AsyncRawKv>(
+    raw: &R,
+    prefix: &[u8],
+) -> Result<bool, FlatError<R::Error>> {
+    let (start, end) = prefix_data_probe_range(prefix);
+    Ok(!raw
+        .scan(
+            Bound::Included(start.as_slice()),
+            Bound::Excluded(end.as_slice()),
+            true,
+            Some(1),
+        )
+        .await?
+        .is_empty())
+}
+
+/// Asynchronous counterpart to [`create_or_open`].
+///
+/// Uses an explicit stack so deep paths neither allocate boxed recursive
+/// futures nor depend on call-stack depth, while preserving the layer's exact
+/// allocation and row-write order.
+pub async fn create_or_open_async<R: AsyncRawKv, RNG: RngExt + MaybeSend>(
+    raw: &mut R,
+    path: &[&[u8]],
+    allow_create: bool,
+    rng: &mut RNG,
+) -> Result<Option<Vec<u8>>, FlatError<R::Error>> {
+    check_version_async(raw, false).await?;
+    if let Some(prefix) = find_async(raw, path).await? {
+        return Ok(Some(prefix));
+    }
+    if !allow_create {
+        return Ok(None);
+    }
+
+    let mut pending: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut current_path = path;
+    let mut parent_node = loop {
+        check_version_async(raw, true).await?;
+        let new_prefix = tuple::pack_i64(allocate_async(raw, rng).await?);
+        if prefix_data_region_occupied_async(raw, &new_prefix).await? {
+            return Err(FlatError::Corrupt);
+        }
+        if !is_prefix_free_async(raw, &new_prefix).await? {
+            return Err(FlatError::Corrupt);
+        }
+        let (last, parent_path) = current_path
+            .split_last()
+            .expect("find said the path is missing; it is non-empty");
+        let name = core::str::from_utf8(last).map_err(|_| FlatError::Corrupt)?;
+        pending.push((name, new_prefix));
+
+        if parent_path.is_empty() {
+            break ROOT_NODE.to_vec();
+        }
+        check_version_async(raw, false).await?;
+        if let Some(parent_prefix) = find_async(raw, parent_path).await? {
+            break node_subspace(&parent_prefix);
+        }
+        current_path = parent_path;
+    };
+
+    let mut target_prefix = Vec::new();
+    while let Some((name, new_prefix)) = pending.pop() {
+        raw.insert(&child_key(&parent_node, name), &new_prefix)
+            .await?;
+        let child_node = node_subspace(&new_prefix);
+        raw.insert(&layer_key(&child_node), &[]).await?;
+        parent_node = child_node;
+        target_prefix = new_prefix;
+    }
+    Ok(Some(target_prefix))
+}
+
+/// Asynchronous counterpart to [`list_children`].
+pub async fn list_children_async<R: AsyncRawKv>(
+    raw: &R,
+    prefix: &[u8],
+) -> Result<Vec<String>, FlatError<R::Error>> {
+    let node = node_subspace(prefix);
+    let r = children_key_range(&node);
+    let (s, e) = bounds_ref(&r);
+    let rows = raw.scan(s, e, true, None).await?;
+    unpack_child_rows(&node, &rows)
+}
+
+/// Asynchronous counterpart to [`remove_dir`].
+pub async fn remove_dir_async<R: AsyncRawKv>(
+    raw: &mut R,
+    path: &[&[u8]],
+) -> Result<bool, FlatError<R::Error>> {
+    check_version_async(raw, true).await?;
+    if path.is_empty() {
+        return Err(FlatError::Corrupt);
+    }
+    let Some(prefix) = find_async(raw, path).await? else {
+        return Ok(false);
+    };
+    remove_recursive_async(raw, &prefix).await?;
+    let (last, parent_path) = path.split_last().expect("empty path rejected above");
+    if let Some(parent_prefix) = find_async(raw, parent_path).await? {
+        let name = core::str::from_utf8(last).map_err(|_| FlatError::Corrupt)?;
+        let parent_node = node_subspace(&parent_prefix);
+        raw.delete(&child_key(&parent_node, name)).await?;
+    }
+    Ok(true)
+}
+
+async fn remove_recursive_async<R: AsyncRawKv>(
+    raw: &mut R,
+    prefix: &[u8],
+) -> Result<(), FlatError<R::Error>> {
+    enum Frame {
+        Expand(Vec<u8>),
+        Clear(Vec<u8>),
+    }
+
+    let mut stack = vec![Frame::Expand(prefix.to_vec())];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Expand(prefix) => {
+                let node = node_subspace(&prefix);
+                let r = children_key_range(&node);
+                let (s, e) = bounds_ref(&r);
+                let rows = raw.scan(s, e, true, None).await?;
+                for row in &rows {
+                    if unpack_i64_full(&row.value).is_none() {
+                        return Err(FlatError::Corrupt);
+                    }
+                }
+                stack.push(Frame::Clear(prefix));
+                for row in rows.into_iter().rev() {
+                    stack.push(Frame::Expand(row.value));
+                }
+            }
+            Frame::Clear(prefix) => {
+                let node = node_subspace(&prefix);
+                let dr = data_region(&prefix);
+                let (ds, de) = bounds_ref(&dr);
+                raw.clear_range(ds, de).await?;
+                let nr = node_key_range(&node);
+                let (ns, ne) = bounds_ref(&nr);
+                raw.clear_range(ns, ne).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Asynchronous counterpart to [`validate`].
+pub async fn validate_async<R: AsyncRawKv>(raw: &R) -> Result<(usize, usize), FlatError<R::Error>> {
+    let mut node_scan_start = NODE_PREFIX.to_vec();
+    node_scan_start.push(0);
+    let node_rows = raw
+        .scan(
+            Bound::Included(node_scan_start.as_slice()),
+            Bound::Unbounded,
+            true,
+            None,
+        )
+        .await?;
+    let data_end = vec![NODE_PREFIX[0], 0x00];
+    let data_rows_scan = raw
+        .scan(
+            Bound::Unbounded,
+            Bound::Excluded(data_end.as_slice()),
+            true,
+            None,
+        )
+        .await?;
+    validate_scanned_rows(&node_rows, &data_rows_scan)
 }
 
 /// Split a node-region relative key into (escaped BYTES payload, row

@@ -25,7 +25,7 @@ web-sys = { workspace = true, features = [
     "IdbTransactionMode",
     "IdbObjectStore",
     "IdbRequest",
-    # Full-snapshot cursors and raw-adapter test fixtures.
+    # Bounded range cursors and raw-adapter test fixtures.
     "IdbCursor",
     "IdbCursorWithValue",
     "IdbCursorDirection",

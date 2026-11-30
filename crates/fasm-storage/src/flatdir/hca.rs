@@ -26,7 +26,34 @@ use rand::RngExt;
 use crate::flatdir::error::FlatError;
 use crate::flatdir::layout::{COUNTERS_BASE, RECENT_BASE, counter_key, recent_key};
 use crate::flatdir::tuple::unpack_i64_full;
-use crate::rawkv::RawKv;
+use crate::maybe_send::MaybeSend;
+use crate::rawkv::{AsyncRawKv, RawKv};
+use crate::stream::KvPair;
+
+/// A `Send + Sync` zero-sized RNG adapter backed by `rand::rng()`.
+///
+/// Holding `ThreadRng` directly across an `.await` point makes an async future
+/// `!Send`. This adapter obtains the thread-local generator only inside
+/// synchronous sampling calls, keeping async directory allocation futures
+/// `Send` on native targets.
+pub(crate) struct ThreadRngSource;
+
+impl rand::TryRng for ThreadRngSource {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(rand::Rng::next_u32(&mut rand::rng()))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(rand::Rng::next_u64(&mut rand::rng()))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        rand::Rng::fill_bytes(&mut rand::rng(), dst);
+        Ok(())
+    }
+}
 
 /// The window size for a window start (verbatim from the layer).
 pub fn window_size(start: i64) -> i64 {
@@ -37,6 +64,38 @@ pub fn window_size(start: i64) -> i64 {
     }
 }
 
+fn counters_scan_range() -> (Vec<u8>, Vec<u8>) {
+    let mut start = COUNTERS_BASE.to_vec();
+    start.push(0);
+    let mut end = COUNTERS_BASE.to_vec();
+    end.push(0xFF);
+    end.push(0);
+    (start, end)
+}
+
+fn decode_window_start<E>(pair: Option<&KvPair>) -> Result<i64, FlatError<E>> {
+    let Some(pair) = pair else {
+        return Ok(0);
+    };
+    let rel = &pair.key[COUNTERS_BASE.len()..];
+    // The counter key is the base followed by a packed i64 window start.
+    unpack_i64_full(rel).ok_or(FlatError::Corrupt)
+}
+
+fn decode_counter<E>(value: Option<Vec<u8>>) -> Result<i64, FlatError<E>> {
+    match value {
+        Some(v) if v.len() == 8 => Ok(i64::from_le_bytes(
+            v.as_slice().try_into().expect("length checked as 8 bytes"),
+        )),
+        Some(_) => Err(FlatError::Corrupt),
+        None => Ok(0),
+    }
+}
+
+fn encode_counter(count: i64) -> [u8; 8] {
+    count.to_le_bytes()
+}
+
 /// Read the start of the latest window from the counters subspace.
 ///
 /// The subspace holds at most one live counter row (abandoned rows are
@@ -44,22 +103,27 @@ pub fn window_size(start: i64) -> i64 {
 /// largest window start — the flat equivalent of FDB's reverse-scan
 /// limit-1 read.
 fn last_window_start<R: RawKv>(raw: &R) -> Result<i64, FlatError<R::Error>> {
-    let mut start = COUNTERS_BASE.to_vec();
-    start.push(0);
-    let mut end = COUNTERS_BASE.to_vec();
-    end.push(0xFF);
-    end.push(0);
+    let (start, end) = counters_scan_range();
     let rows = raw.scan(
         core::ops::Bound::Included(start.as_slice()),
         core::ops::Bound::Excluded(end.as_slice()),
         true,
     )?;
-    let Some(pair) = rows.last() else {
-        return Ok(0);
-    };
-    let rel = &pair.key[COUNTERS_BASE.len()..];
-    // The counter key is the base followed by a packed i64 window start.
-    unpack_i64_full(rel).ok_or(FlatError::Corrupt)
+    decode_window_start(rows.last())
+}
+
+/// Read the start of the latest window using a reverse limit-1 scan.
+async fn last_window_start_async<R: AsyncRawKv>(raw: &R) -> Result<i64, FlatError<R::Error>> {
+    let (start, end) = counters_scan_range();
+    let rows = raw
+        .scan(
+            core::ops::Bound::Included(start.as_slice()),
+            core::ops::Bound::Excluded(end.as_slice()),
+            false,
+            Some(1),
+        )
+        .await?;
+    decode_window_start(rows.first())
 }
 
 /// Allocate a prefix value from the HCA.
@@ -97,17 +161,12 @@ pub fn allocate<R: RawKv, RNG: RngExt>(
             }
             let key = counter_key(start);
             // Read the pre-increment count (FDB's atomic-op snapshot).
-            let count: i64 = match raw.get(&key)? {
-                Some(v) if v.len() == 8 => i64::from_le_bytes(v.as_slice().try_into().unwrap()),
-                Some(_) => return Err(FlatError::Corrupt),
-                None => 0,
-            };
+            let count = decode_counter(raw.get(&key)?)?;
             let window = window_size(start);
             if count * 2 < window {
                 // Increment after the window decision (see the module
                 // docs); the row lands where FDB's atomic op left it.
-                let mut v = [0u8; 8];
-                v.copy_from_slice(&(count + 1).to_le_bytes());
+                let v = encode_counter(count + 1);
                 raw.insert(&key, &v)?;
                 break window;
             }
@@ -128,6 +187,60 @@ pub fn allocate<R: RawKv, RNG: RngExt>(
             if claimed.is_none() {
                 // No conflict range: the single writer is the only
                 // contender (see the module docs).
+                return Ok(candidate);
+            }
+        }
+    }
+}
+
+/// Asynchronous counterpart to [`allocate`] over an [`AsyncRawKv`] view.
+///
+/// Performs the same windowed allocation and row writes, using bounded
+/// reverse limit-1 scans for window discovery.
+pub async fn allocate_async<R: AsyncRawKv, RNG: RngExt + MaybeSend>(
+    raw: &mut R,
+    rng: &mut RNG,
+) -> Result<i64, FlatError<R::Error>> {
+    'outer: loop {
+        let mut start = last_window_start_async(raw).await?;
+        let mut window_advanced = false;
+        let window = loop {
+            if window_advanced {
+                let new_counter = counter_key(start);
+                raw.clear_range(
+                    core::ops::Bound::Included(COUNTERS_BASE),
+                    core::ops::Bound::Excluded(new_counter.as_slice()),
+                )
+                .await?;
+                let new_recent = recent_key(start);
+                raw.clear_range(
+                    core::ops::Bound::Included(RECENT_BASE),
+                    core::ops::Bound::Excluded(new_recent.as_slice()),
+                )
+                .await?;
+            }
+            let key = counter_key(start);
+            let count = decode_counter(raw.get(&key).await?)?;
+            let window = window_size(start);
+            if count * 2 < window {
+                let v = encode_counter(count + 1);
+                raw.insert(&key, &v).await?;
+                break window;
+            }
+            start += window;
+            window_advanced = true;
+        };
+
+        loop {
+            let candidate = rng.random_range(start..start + window);
+            let recent = recent_key(candidate);
+            let claimed = raw.exists(&recent).await?;
+            raw.insert(&recent, &[]).await?;
+            let latest = last_window_start_async(raw).await?;
+            if latest > start {
+                continue 'outer;
+            }
+            if !claimed {
                 return Ok(candidate);
             }
         }

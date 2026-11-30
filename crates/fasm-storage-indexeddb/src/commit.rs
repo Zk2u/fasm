@@ -8,18 +8,17 @@ use std::{
 
 use fasm_storage::Commit;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use web_sys::{Event, IdbObjectStore, IdbRequest, IdbTransaction, IdbTransactionMode, console};
+use web_sys::{Event, IdbKeyRange, IdbObjectStore, IdbRequest, IdbTransaction, console};
 
 use crate::{
     IndexedDbError, IndexedDbTransaction, Revision,
     idb::{
-        DetachedId, KV_STORE, META_STORE, REVISION_KEY, RequestFuture, TransactionOutcome,
-        bytes_to_js, detach, dom_error, log_detached_failure, release, revision_from_js,
-        revision_to_js,
+        DetachedId, KV_STORE, KeyRange, META_STORE, REVISION_KEY, bytes_to_js, detach, dom_error,
+        key_range, log_detached_failure, release, revision_from_js, revision_to_js,
     },
     operation::{OperationReceiver, OperationSender},
-    overlay::WriteBuffer,
-    store::{Scope, readonly_result},
+    overlay::{WriteBuffer, WriteOp},
+    store::Scope,
 };
 
 #[cfg(test)]
@@ -28,11 +27,20 @@ use crate::session::FaultInjection;
 type EventHandler = RefCell<Option<Closure<dyn FnMut(Event)>>>;
 type CommitResult = Result<(), IndexedDbError>;
 
-struct PreparedOp {
-    key: JsValue,
-    value: Option<JsValue>,
-    #[cfg(test)]
-    use_add: bool,
+enum PreparedOp {
+    ClearAll,
+    DeleteRange {
+        range: IdbKeyRange,
+    },
+    Put {
+        key: JsValue,
+        value: JsValue,
+        #[cfg(test)]
+        use_add: bool,
+    },
+    DeleteKey {
+        key: JsValue,
+    },
 }
 
 enum RequestedAbort {
@@ -44,9 +52,10 @@ enum RequestedAbort {
 /// Finalizes exactly one buffered session in one readwrite transaction.
 ///
 /// The session's observed revision is compared and advanced in the same
-/// transaction as every buffered set and tombstone. A mismatch aborts before
-/// writes are enqueued, so two sessions cannot both commit from one revision.
-/// The resulting errors have these replay guarantees:
+/// transaction as every buffered set, point tombstone, and coalesced range
+/// delete (`clear_range`). A mismatch aborts before writes are enqueued, so
+/// two sessions cannot both commit from one revision. The resulting errors
+/// have these replay guarantees:
 ///
 /// | Result | Safe to retry from a fresh session? |
 /// | --- | --- |
@@ -71,7 +80,7 @@ impl Commit for IndexedDbTransaction {
 
     async fn commit(mut self) -> CommitResult {
         if self.engine.raw().buffer.is_empty() {
-            return validate_empty_fence(&self.store, self.expected).await;
+            return self.store.check_revision(self.expected).await;
         }
         let next = self.expected.next()?;
 
@@ -80,7 +89,7 @@ impl Commit for IndexedDbTransaction {
         #[cfg(test)]
         let prepared = prepare_ops(buffer, &self.faults)?;
         #[cfg(not(test))]
-        let prepared = prepare_ops(buffer);
+        let prepared = prepare_ops(buffer)?;
 
         let transaction = self.store.begin_durable(Scope::KvAndMeta)?;
         CommitOperation::start(
@@ -92,26 +101,6 @@ impl Commit for IndexedDbTransaction {
             self.faults.fail_abort,
         )
         .await
-    }
-}
-
-async fn validate_empty_fence(store: &crate::IndexedDbStore, expected: Revision) -> CommitResult {
-    let transaction = store.begin(IdbTransactionMode::Readonly, Scope::Meta)?;
-    let metadata = transaction
-        .object_store(META_STORE)
-        .map_err(|value| dom_error(&value))?;
-    let request = metadata
-        .get(&JsValue::from_str(REVISION_KEY))
-        .map_err(|value| dom_error(&value))?;
-    let outcome = TransactionOutcome::new(transaction);
-    let revision = RequestFuture::new(request).await;
-    readonly_result(outcome.await)?;
-    let revision = revision_from_js(&revision?)?;
-
-    if revision == expected {
-        Ok(())
-    } else {
-        Err(IndexedDbError::Conflict)
     }
 }
 
@@ -443,15 +432,28 @@ impl CommitOperation {
 }
 
 #[cfg(not(test))]
-fn prepare_ops(buffer: WriteBuffer) -> Vec<PreparedOp> {
-    buffer
-        .drain_ops()
-        .into_iter()
-        .map(|(key, value)| PreparedOp {
-            key: bytes_to_js(&key),
-            value: value.map(|value| bytes_to_js(&value)),
-        })
-        .collect()
+fn prepare_ops(buffer: WriteBuffer) -> Result<Vec<PreparedOp>, IndexedDbError> {
+    let mut prepared = Vec::with_capacity(buffer.len());
+    for op in buffer.drain_ops() {
+        match op {
+            WriteOp::ClearRange(range) => {
+                let (start, end) = range.as_bounds();
+                match key_range(start, end)? {
+                    KeyRange::Empty => {}
+                    KeyRange::All => prepared.push(PreparedOp::ClearAll),
+                    KeyRange::Bounded(range) => prepared.push(PreparedOp::DeleteRange { range }),
+                }
+            }
+            WriteOp::Put { key, value } => prepared.push(PreparedOp::Put {
+                key: bytes_to_js(&key),
+                value: bytes_to_js(&value),
+            }),
+            WriteOp::Delete { key } => prepared.push(PreparedOp::DeleteKey {
+                key: bytes_to_js(&key),
+            }),
+        }
+    }
+    Ok(prepared)
 }
 
 #[cfg(test)]
@@ -459,35 +461,60 @@ fn prepare_ops(
     buffer: WriteBuffer,
     faults: &FaultInjection,
 ) -> Result<Vec<PreparedOp>, IndexedDbError> {
-    buffer
-        .drain_ops()
-        .into_iter()
-        .map(|(key, value)| {
-            if faults.fail_conversion_of.as_deref() == Some(key.as_slice()) {
-                return Err(IndexedDbError::Corrupt {
-                    detail: "injected conversion failure".to_owned(),
+    let mut prepared = Vec::with_capacity(buffer.len());
+    for op in buffer.drain_ops() {
+        match op {
+            WriteOp::ClearRange(range) => {
+                let (start, end) = range.as_bounds();
+                match key_range(start, end)? {
+                    KeyRange::Empty => {}
+                    KeyRange::All => prepared.push(PreparedOp::ClearAll),
+                    KeyRange::Bounded(range) => prepared.push(PreparedOp::DeleteRange { range }),
+                }
+            }
+            WriteOp::Put { key, value } => {
+                if faults.fail_conversion_of.as_deref() == Some(key.as_slice()) {
+                    return Err(IndexedDbError::Corrupt {
+                        detail: "injected conversion failure".to_owned(),
+                    });
+                }
+                let use_add = faults.fail_request_of.as_deref() == Some(key.as_slice());
+                let key = if faults.fail_enqueue_of.as_deref() == Some(key.as_slice()) {
+                    JsValue::UNDEFINED
+                } else {
+                    bytes_to_js(&key)
+                };
+                prepared.push(PreparedOp::Put {
+                    key,
+                    value: bytes_to_js(&value),
+                    use_add,
                 });
             }
-            let use_add = faults.fail_request_of.as_deref() == Some(key.as_slice());
-            let key = if faults.fail_enqueue_of.as_deref() == Some(key.as_slice()) {
-                JsValue::UNDEFINED
-            } else {
-                bytes_to_js(&key)
-            };
-            Ok(PreparedOp {
-                key,
-                value: value.map(|value| bytes_to_js(&value)),
-                use_add,
-            })
-        })
-        .collect()
+            WriteOp::Delete { key } => {
+                if faults.fail_conversion_of.as_deref() == Some(key.as_slice()) {
+                    return Err(IndexedDbError::Corrupt {
+                        detail: "injected conversion failure".to_owned(),
+                    });
+                }
+                let key = if faults.fail_enqueue_of.as_deref() == Some(key.as_slice()) {
+                    JsValue::UNDEFINED
+                } else {
+                    bytes_to_js(&key)
+                };
+                prepared.push(PreparedOp::DeleteKey { key });
+            }
+        }
+    }
+    Ok(prepared)
 }
 
 #[cfg(not(test))]
 fn enqueue(store: &IdbObjectStore, op: PreparedOp) -> Result<(), IndexedDbError> {
-    match op.value {
-        Some(value) => store.put_with_key(&value, &op.key),
-        None => store.delete(&op.key),
+    match op {
+        PreparedOp::ClearAll => store.clear(),
+        PreparedOp::DeleteRange { range } => store.delete(range.as_ref()),
+        PreparedOp::Put { key, value } => store.put_with_key(&value, &key),
+        PreparedOp::DeleteKey { key } => store.delete(&key),
     }
     .map(|_| ())
     .map_err(|value| dom_error(&value))
@@ -495,10 +522,20 @@ fn enqueue(store: &IdbObjectStore, op: PreparedOp) -> Result<(), IndexedDbError>
 
 #[cfg(test)]
 fn enqueue(store: &IdbObjectStore, op: PreparedOp) -> Result<(), IndexedDbError> {
-    match (op.value, op.use_add) {
-        (Some(value), true) => store.add_with_key(&value, &op.key),
-        (Some(value), false) => store.put_with_key(&value, &op.key),
-        (None, _) => store.delete(&op.key),
+    match op {
+        PreparedOp::ClearAll => store.clear(),
+        PreparedOp::DeleteRange { range } => store.delete(range.as_ref()),
+        PreparedOp::Put {
+            key,
+            value,
+            use_add: true,
+        } => store.add_with_key(&value, &key),
+        PreparedOp::Put {
+            key,
+            value,
+            use_add: false,
+        } => store.put_with_key(&value, &key),
+        PreparedOp::DeleteKey { key } => store.delete(&key),
     }
     .map(|_| ())
     .map_err(|value| dom_error(&value))
